@@ -57,15 +57,52 @@ export const DEFAULT_ANALYST_SETTINGS = {
   maxTokens: 450,
 };
 
+/**
+ * Normalize a configured maxTokens setting.
+ * Preserves `0` (Unlimited / provider default) instead of treating it as falsy.
+ */
+export function resolveMaxTokens(value) {
+  if (value === undefined || value === null || value === '') {
+    return DEFAULT_ANALYST_SETTINGS.maxTokens;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) {
+    return DEFAULT_ANALYST_SETTINGS.maxTokens;
+  }
+  return Math.round(num);
+}
+
+/**
+ * Build an OpenAI-compatible /chat/completions request body.
+ * Omits `max_tokens` when maxTokens is 0 (Unlimited) so reasoning models are not truncated.
+ */
+export function buildChatRequestPayload({ model, messages, temperature = 0.35, maxTokens, stream = true }) {
+  const payload = {
+    model,
+    messages,
+    temperature,
+    stream: Boolean(stream),
+  };
+  const resolvedMaxTokens = resolveMaxTokens(maxTokens);
+  if (resolvedMaxTokens > 0) {
+    payload.max_tokens = resolvedMaxTokens;
+  }
+  return payload;
+}
+
 export function loadAnalystSettings() {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_ANALYST_SETTINGS };
     const raw = localStorage.getItem(ANALYST_SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_ANALYST_SETTINGS };
     const parsed = JSON.parse(raw);
-    return {
+    const merged = {
       ...DEFAULT_ANALYST_SETTINGS,
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
+    };
+    return {
+      ...merged,
+      maxTokens: resolveMaxTokens(merged.maxTokens),
     };
   } catch {
     return { ...DEFAULT_ANALYST_SETTINGS };

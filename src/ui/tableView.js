@@ -3,10 +3,12 @@ import {
   ANALYST_PRESETS,
   ANALYST_SYSTEM_PROMPT,
   buildAnalystContext,
+  buildChatRequestPayload,
   formatContextBriefing,
   generateOfflineAnalysis,
   loadAnalystSettings,
   parseStreamingContent,
+  resolveMaxTokens,
   saveAnalystSettings,
 } from '../ai/analyst.js';
 import { decideAIAction } from '../ai/decision.js';
@@ -1626,6 +1628,8 @@ export class TableView {
         ...recentHistory,
       ];
 
+      const maxTokens = resolveMaxTokens(s.maxTokens);
+      let finishReason = null;
       let res;
       if (this.hasServerProxy) {
         res = await fetch('/api/analyst/chat', {
@@ -1638,7 +1642,7 @@ export class TableView {
             apiKey: s.apiKey,
             messages: apiMessages,
             temperature: 0.35,
-            maxTokens: Number(s.maxTokens) || 450,
+            maxTokens,
             stream: true,
           }),
         });
@@ -1655,13 +1659,15 @@ export class TableView {
           method: 'POST',
           headers,
           signal: this.coachAbortController.signal,
-          body: JSON.stringify({
-            model: s.model,
-            messages: apiMessages,
-            temperature: 0.35,
-            max_tokens: Number(s.maxTokens) || 450,
-            stream: true,
-          }),
+          body: JSON.stringify(
+            buildChatRequestPayload({
+              model: s.model,
+              messages: apiMessages,
+              temperature: 0.35,
+              maxTokens,
+              stream: true,
+            })
+          ),
         });
       }
 
@@ -1698,12 +1704,18 @@ export class TableView {
             if (chunk.model) {
               streamingMsg.meta = `${chunk.model.split('/').pop()} · Hand #${ctx.handNumber}`;
             }
-            const delta = chunk.choices?.[0]?.delta;
+            const choice = chunk.choices?.[0];
+            if (choice?.finish_reason) {
+              finishReason = choice.finish_reason;
+            }
+            const delta = choice?.delta;
             if (!delta) continue;
 
             if (delta.reasoning_content || delta.reasoning) {
-              streamingMsg.isThinking = true;
-              updateStreamingDOM();
+              if (!streamingMsg.isThinking) {
+                streamingMsg.isThinking = true;
+                updateStreamingDOM();
+              }
             }
             if (typeof delta.content === 'string' && delta.content.length > 0) {
               streamingMsg.rawText += delta.content;
@@ -1716,6 +1728,7 @@ export class TableView {
         }
       } else {
         const data = await res.json().catch(() => ({}));
+        finishReason = data.choices?.[0]?.finish_reason || null;
         streamingMsg.rawText = data.reply || data.choices?.[0]?.message?.content || '';
         streamingMsg.text = parseStreamingContent(streamingMsg.rawText).visible;
         if (data.model) {
@@ -1728,9 +1741,15 @@ export class TableView {
       if (!streamingMsg.text.trim()) {
         // Remove empty placeholder and show clear message
         this.coachMessages = this.coachMessages.filter((m) => m !== streamingMsg);
+        const emptyMsg =
+          maxTokens === 0 && finishReason === 'length'
+            ? 'Model hit your local server’s max token limit during thinking (even with Response Length set to Unlimited). Increase the server’s max output tokens or disable thinking mode on your local server.'
+            : maxTokens > 0 && finishReason === 'length'
+              ? `Model hit the ${maxTokens}-token Response Length limit during thinking. Set Response Length to Unlimited in ⚙ Setup or disable thinking mode on your local server.`
+              : 'Model finished without emitting visible text (it may have hit max tokens during thinking). Try setting Response Length to Unlimited in ⚙ Setup or disabling thinking mode on your local server.';
         this.coachMessages.push({
           role: 'error',
-          text: 'Model finished without emitting visible text (it may have hit max tokens during thinking). Try increasing Response Length in ⚙ Setup or disabling thinking mode on your local server.',
+          text: emptyMsg,
           handNumber: ctx.handNumber,
           street: ctx.street,
         });
@@ -1762,6 +1781,7 @@ export class TableView {
 
   openCoachSettingsModal() {
     const s = { ...this.analystSettings };
+    const currentMaxTokens = resolveMaxTokens(s.maxTokens);
     const hasServerKey = Boolean(this.serverAnalystConfig?.hasServerApiKey);
 
     const presetsHTML = ANALYST_PRESETS.map(
@@ -1806,10 +1826,10 @@ export class TableView {
             <div class="coach-field">
               <label class="coach-label" for="cs-maxtokens">Response Length</label>
               <select id="cs-maxtokens" class="coach-input-field">
-                <option value="320" ${Number(s.maxTokens) === 320 ? 'selected' : ''}>Fast &amp; Concise (320 tokens — best for local models)</option>
-                <option value="450" ${!s.maxTokens || Number(s.maxTokens) === 450 ? 'selected' : ''}>Balanced (450 tokens — default)</option>
-                <option value="900" ${Number(s.maxTokens) === 900 ? 'selected' : ''}>Detailed (900 tokens — allows reasoning/deep dives)</option>
-                <option value="0" ${Number(s.maxTokens) === 0 ? 'selected' : ''}>Unlimited (provider default)</option>
+                <option value="320" ${currentMaxTokens === 320 ? 'selected' : ''}>Fast &amp; Concise (320 tokens — best for non-reasoning local models)</option>
+                <option value="450" ${currentMaxTokens === 450 ? 'selected' : ''}>Balanced (450 tokens — default)</option>
+                <option value="900" ${currentMaxTokens === 900 ? 'selected' : ''}>Detailed (900 tokens — longer replies)</option>
+                <option value="0" ${currentMaxTokens === 0 ? 'selected' : ''}>Unlimited (provider default — best for reasoning models)</option>
               </select>
             </div>
 
@@ -1926,7 +1946,7 @@ export class TableView {
             baseUrl: baseUrlEl.value.trim(),
             model: modelEl.value.trim(),
             apiKey: apiKeyEl.value.trim(),
-            maxTokens: Number(maxTokensEl?.value ?? 450),
+            maxTokens: resolveMaxTokens(maxTokensEl?.value),
           };
           saveAnalystSettings(this.analystSettings);
           closeModal();

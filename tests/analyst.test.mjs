@@ -4,11 +4,13 @@ import http from 'node:http';
 
 import {
   buildAnalystContext,
+  buildChatRequestPayload,
   computePostflopPosition,
   computeSeatPositions,
   formatContextBriefing,
   generateOfflineAnalysis,
   parseStreamingContent,
+  resolveMaxTokens,
 } from '../src/ai/analyst.js';
 import { TableHUD } from '../src/ai/hud.js';
 import { createAppServer, normalizeOpenAIBaseUrl } from '../server.mjs';
@@ -229,6 +231,96 @@ test('parseStreamingContent strips thought/think blocks and detects active think
     visible: 'Fold here.',
     isThinking: false,
   });
+});
+
+test('resolveMaxTokens preserves 0 (Unlimited) and buildChatRequestPayload omits max_tokens when Unlimited', () => {
+  assert.equal(resolveMaxTokens(0), 0);
+  assert.equal(resolveMaxTokens('0'), 0);
+  assert.equal(resolveMaxTokens(320), 320);
+  assert.equal(resolveMaxTokens('900'), 900);
+  assert.equal(resolveMaxTokens(undefined), 450);
+  assert.equal(resolveMaxTokens(null), 450);
+  assert.equal(resolveMaxTokens(''), 450);
+  assert.equal(resolveMaxTokens(-10), 450);
+  assert.equal(resolveMaxTokens('not-a-number'), 450);
+
+  const unlimitedPayload = buildChatRequestPayload({
+    model: 'google/gemma-4-26b-a4b-qat',
+    messages: [{ role: 'user', content: 'Analyze' }],
+    maxTokens: 0,
+    stream: true,
+  });
+  assert.equal('max_tokens' in unlimitedPayload, false);
+
+  const limitedPayload = buildChatRequestPayload({
+    model: 'google/gemma-4-26b-a4b-qat',
+    messages: [{ role: 'user', content: 'Analyze' }],
+    maxTokens: 900,
+    stream: true,
+  });
+  assert.equal(limitedPayload.max_tokens, 900);
+});
+
+test('server OpenAI proxy omits max_tokens when maxTokens is 0 (Unlimited) and forwards positive limits', async (t) => {
+  const seenPayloads = [];
+  const mockOpenAI = http.createServer(async (req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      seenPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      res.write(`data: ${JSON.stringify({ model: 'gemma-4', choices: [{ delta: { content: '**Call**' } }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockOpenAI.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockOpenAI.address().port;
+  t.after(() => mockOpenAI.close());
+
+  const appServer = createAppServer();
+  await new Promise((resolve) => appServer.listen(0, '127.0.0.1', resolve));
+  const appPort = appServer.address().port;
+  t.after(() => appServer.close());
+
+  // Unlimited (maxTokens: 0)
+  const unlimitedRes = await fetch(`http://127.0.0.1:${appPort}/api/analyst/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: 'gemma-4',
+      apiKey: '',
+      stream: true,
+      maxTokens: 0,
+      messages: [{ role: 'user', content: 'Analyze' }],
+    }),
+  });
+  assert.equal(unlimitedRes.status, 200);
+  await unlimitedRes.text();
+
+  // Explicit limit (maxTokens: 900)
+  const limitedRes = await fetch(`http://127.0.0.1:${appPort}/api/analyst/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: 'gemma-4',
+      apiKey: '',
+      stream: true,
+      maxTokens: 900,
+      messages: [{ role: 'user', content: 'Analyze' }],
+    }),
+  });
+  assert.equal(limitedRes.status, 200);
+  await limitedRes.text();
+
+  assert.equal('max_tokens' in seenPayloads[0], false);
+  assert.equal(seenPayloads[1].max_tokens, 900);
 });
 
 test('server OpenAI proxy streams SSE chunks live when stream: true', async (t) => {
